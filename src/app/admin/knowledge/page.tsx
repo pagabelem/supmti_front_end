@@ -11,9 +11,9 @@ function headers(): HeadersInit { const u = getUid(); const h: Record<string,str
 
 interface Doc {
   id: string; title: string; source?: string; filename?: string;
-  uploaded_at?: string; chunks_count?: number;
-  file_type?: string; file_size?: number;
-  etat?: 'indexe' | 'a_reindexer' | 'vide';
+  uploaded_at?: string | null; chunks_count?: number;
+  file_type?: string; file_size?: number | null;
+  etat?: 'indexe' | 'a_reindexer' | 'vide' | 'illisible' | 'orphelin';
   pinned?: boolean; systeme?: boolean;
 }
 
@@ -637,7 +637,11 @@ export default function AdminKnowledge() {
                         ? `✓ ${doc.chunks_count ?? 0} chunks`
                         : doc.etat === 'vide'
                           ? 'Fichier vide'
-                          : 'À réindexer'}
+                          : doc.etat === 'illisible'
+                            ? 'Fichier illisible — ignoré par SAMI'
+                            : doc.etat === 'orphelin'
+                              ? `Fichier absent — ${doc.chunks_count ?? 0} chunks encore dans l'index`
+                              : 'À réindexer'}
                     </span>
                     {doc.file_size != null && (
                       <span className="text-[10px] text-gray-400 dark:text-slate-500">
@@ -651,7 +655,7 @@ export default function AdminKnowledge() {
                     <Loader2 size={16} className="animate-spin text-[#006666] mx-3"/>
                   ) : (
                     <>
-                      <button onClick={() => togglePin(doc)} disabled={working}
+                      {doc.etat !== 'orphelin' && <button onClick={() => togglePin(doc)} disabled={working}
                         title={doc.pinned ? 'Ne plus envoyer en entier à SAMI' : 'Définir comme document principal'}
                         className={cn("p-2 rounded-xl transition-all disabled:opacity-40",
                           doc.pinned
@@ -659,17 +663,17 @@ export default function AdminKnowledge() {
                             : "text-gray-400 dark:text-slate-500 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-[#006666]"
                         )}>
                         <Pin size={15}/>
-                      </button>
+                      </button>}
                       <button onClick={() => handleView(doc)}
                         title="Voir le contenu du document"
                         className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-gray-500 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-[#006666] transition-all">
                         <Eye size={13}/> Voir
                       </button>
-                      <button onClick={() => askReplace(doc)} disabled={working}
+                      {doc.etat !== 'orphelin' && <button onClick={() => askReplace(doc)} disabled={working}
                         title="Remplacer par un nouveau fichier"
                         className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-gray-500 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-[#006666] transition-all disabled:opacity-40">
                         <RefreshCw size={13}/> Remplacer
-                      </button>
+                      </button>}
                       <button onClick={() => handleDelete(doc)} disabled={working}
                         title="Supprimer ce document"
                         className="p-2 rounded-xl text-gray-400 dark:text-slate-500 hover:bg-red-50 dark:hover:bg-red-950/30 hover:text-red-500 transition-all disabled:opacity-40">
