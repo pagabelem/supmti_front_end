@@ -2,7 +2,7 @@
 // src/app/admin/knowledge/page.tsx
 'use client';
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { Database, Upload, Trash2, Loader2, Plus, CheckCircle2, Search, RefreshCw, X, AlertCircle, Brain, Zap, Info, XCircle, Pin, Eye, Download } from 'lucide-react';
+import { Database, Upload, Trash2, Loader2, Plus, CheckCircle2, Search, RefreshCw, X, AlertCircle, Brain, Zap, Info, XCircle, Pin, Eye, Download, Power } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
@@ -21,6 +21,8 @@ interface IndexInfo {
   total_documents: number; total_chunks: number;
   derniere_indexation?: string | null; a_jour: boolean;
 }
+
+interface Integre { actif: boolean; chars: number; }
 
 // Extrait le message d'erreur renvoyé par l'API ({detail: "..."} ou {error: "..."})
 async function errText(res: Response): Promise<string> {
@@ -117,6 +119,9 @@ export default function AdminKnowledge() {
   const replaceTarget = useRef<Doc | null>(null);
   // Aperçu du contenu d'un document
   const [viewer, setViewer] = useState<{ doc: Doc; content: string | null } | null>(null);
+  // Données intégrées au code (academic_config.py), envoyées à SAMI à chaque question
+  const [integre, setIntegre] = useState<Integre | null>(null);
+  const [integreBusy, setIntegreBusy] = useState(false);
 
   // États pour les modales
   const [modal, setModal] = useState<{
@@ -133,7 +138,8 @@ export default function AdminKnowledge() {
   const closeModal = () => setModal(prev => ({ ...prev, isOpen: false }));
 
   // Applique la réponse du serveur (liste réelle des documents + état de l'index)
-  const applyState = (data: { documents?: Doc[]; index?: IndexInfo }) => {
+  const applyState = (data: { documents?: Doc[]; index?: IndexInfo; integre?: Integre }) => {
+    if (data.integre) setIntegre(data.integre);
     if (Array.isArray(data.documents)) setDocs(data.documents);
     if (data.index) setIndexInfo(data.index);
   };
@@ -292,6 +298,65 @@ export default function AdminKnowledge() {
           setBusyId(null);
         }
       }
+    );
+  };
+
+  const INTEGRE_DOC: Doc = { id: 'academic_config.py', filename: 'donnees_integrees.txt', title: 'Données intégrées au code (academic_config.py)' };
+
+  const viewIntegre = async () => {
+    setViewer({ doc: INTEGRE_DOC, content: null });
+    try {
+      const res = await fetch(`${API}/api/admin/contexte-integre`, { credentials:'include', headers:headers() });
+      if (!res.ok) {
+        setViewer(null);
+        showModal('Erreur', await errText(res), 'error');
+        return;
+      }
+      const data = await res.json();
+      setViewer({ doc: INTEGRE_DOC, content: String(data.content ?? '') });
+    } catch (err) {
+      console.error('View error:', err);
+      setViewer(null);
+      showModal('Erreur', 'Impossible de contacter le serveur.', 'error');
+    }
+  };
+
+  const setIntegreActif = async (actif: boolean) => {
+    setIntegreBusy(true);
+    try {
+      const h = new Headers(headers());
+      h.set('Content-Type', 'application/json');
+      const res = await fetch(`${API}/api/admin/contexte-integre`, {
+        method:'PATCH', credentials:'include', headers:h, body: JSON.stringify({ actif }),
+      });
+      if (res.ok) {
+        applyState(await res.json());
+        showModal(
+          actif ? 'Données intégrées réactivées' : 'Données intégrées désactivées',
+          actif
+            ? 'SAMI reçoit de nouveau ces informations à chaque question.'
+            : 'SAMI ne reçoit plus ces informations. Il répond désormais uniquement à partir de vos documents (document principal + recherche vectorielle).',
+          'success'
+        );
+      } else {
+        showModal('Erreur', await errText(res), 'error');
+      }
+    } catch (err) {
+      console.error('Integre error:', err);
+      showModal('Erreur', 'Impossible de contacter le serveur.', 'error');
+    } finally {
+      setIntegreBusy(false);
+    }
+  };
+
+  const toggleIntegre = () => {
+    if (!integre) return;
+    if (!integre.actif) { setIntegreActif(true); return; }
+    showModal(
+      'Désactiver les données intégrées',
+      'Ces informations (école, contacts, frais, bourses, filières, admission) sont écrites dans le code et envoyées à SAMI à chaque question.\n\nSi vous les désactivez, SAMI ne s\'appuiera plus que sur vos documents : vérifiez qu\'un document principal contient ces informations à jour.\n\nVous pourrez les réactiver à tout moment.',
+      'warning',
+      () => { closeModal(); setIntegreActif(false); }
     );
   };
 
@@ -512,6 +577,46 @@ export default function AdminKnowledge() {
           </div>
         </div>
       </div>
+
+      {/* Données intégrées au code */}
+      {integre && (
+        <div className={cn("mb-6 flex flex-wrap items-center gap-4 p-5 rounded-2xl bg-white dark:bg-slate-800/50 border",
+          integre.actif ? "border-amber-300 dark:border-amber-500/40" : "border-gray-200 dark:border-slate-700 opacity-80")}>
+          <div className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0 font-black text-[10px] bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400">
+            CODE
+          </div>
+          <div className="flex-1 min-w-[240px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="font-black text-gray-900 dark:text-white text-sm">Données intégrées au code (source initiale de SAMI)</p>
+              <span className={cn("px-2 py-0.5 rounded-full text-[10px] font-bold border",
+                integre.actif
+                  ? "bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-100 dark:border-emerald-500/20"
+                  : "bg-gray-100 dark:bg-slate-700 text-gray-500 dark:text-slate-300 border-gray-200 dark:border-slate-600")}>
+                {integre.actif ? 'Actif — envoyé à chaque question' : 'Désactivé'}
+              </span>
+            </div>
+            <p className="text-xs text-gray-500 dark:text-slate-400 mt-1">
+              École, contacts, frais, bourses, filières et admission, écrits dans le fichier academic_config.py
+              ({integre.chars.toLocaleString('fr-FR')} caractères). Ce n'est pas un document : il ne se modifie pas ici,
+              mais vous pouvez le consulter et le désactiver pour que SAMI n'utilise que vos documents.
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button onClick={viewIntegre}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-gray-500 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-[#006666] transition-all">
+              <Eye size={13}/> Voir
+            </button>
+            <button onClick={toggleIntegre} disabled={integreBusy}
+              className={cn("flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all disabled:opacity-40",
+                integre.actif
+                  ? "text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"
+                  : "text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10")}>
+              {integreBusy ? <Loader2 size={13} className="animate-spin"/> : <Power size={13}/>}
+              {integre.actif ? 'Désactiver' : 'Réactiver'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Upload zone */}
       <div className="mb-8 p-6 rounded-2xl bg-white dark:bg-slate-800/50 border-2 border-dashed border-gray-200 dark:border-slate-600 hover:border-[#006666] dark:hover:border-[#006666] transition-all">
