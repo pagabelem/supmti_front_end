@@ -1,8 +1,8 @@
 /* eslint-disable react/no-unescaped-entities */
 // src/app/admin/knowledge/page.tsx
 'use client';
-import { useEffect, useState, useCallback } from 'react';
-import { Database, Upload, Trash2, Loader2, Plus, CheckCircle2, Search, RefreshCw, X, AlertCircle, Brain, Zap, Info , XCircle  } from 'lucide-react';
+import { useEffect, useState, useCallback, useRef } from 'react';
+import { Database, Upload, Trash2, Loader2, Plus, CheckCircle2, Search, RefreshCw, X, AlertCircle, Brain, Zap, Info, XCircle, Pin } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
@@ -10,9 +10,30 @@ function getUid() { try { return JSON.parse(localStorage.getItem('supmti-auth')|
 function headers(): HeadersInit { const u = getUid(); const h: Record<string,string> = {}; if (u) h['X-User-Id'] = String(u); return h; }
 
 interface Doc {
-  id: string; title: string; source?: string;
+  id: string; title: string; source?: string; filename?: string;
   uploaded_at?: string; chunks_count?: number;
   file_type?: string; file_size?: number;
+  etat?: 'indexe' | 'a_reindexer' | 'vide';
+  pinned?: boolean; systeme?: boolean;
+}
+
+interface IndexInfo {
+  total_documents: number; total_chunks: number;
+  derniere_indexation?: string | null; a_jour: boolean;
+}
+
+// Extrait le message d'erreur renvoyé par l'API ({detail: "..."} ou {error: "..."})
+async function errText(res: Response): Promise<string> {
+  if (res.status === 401 || res.status === 403) {
+    return "Accès réservé aux administrateurs. Reconnectez-vous avec un compte admin.";
+  }
+  const raw = await res.text().catch(() => '');
+  try {
+    const j = JSON.parse(raw);
+    return String(j.detail || j.error || raw || `Erreur ${res.status}`);
+  } catch {
+    return raw || `Erreur ${res.status}`;
+  }
 }
 
 // Composant Modal stylé
@@ -45,7 +66,7 @@ function Modal({ isOpen, onClose, title, message, type = 'info', onConfirm }: {
             </div>
             <h3 className="text-lg font-bold text-gray-900 dark:text-white">{title}</h3>
           </div>
-          <p className="text-sm text-gray-600 dark:text-gray-300 mb-6">{message}</p>
+          <p className="text-sm text-gray-600 dark:text-gray-300 mb-6 whitespace-pre-line">{message}</p>
           <div className="flex gap-3 justify-end">
             {onConfirm ? (
               <>
@@ -75,90 +96,100 @@ function Modal({ isOpen, onClose, title, message, type = 'info', onConfirm }: {
 const TYPE_COLORS: Record<string,string> = {
   pdf:  'bg-red-50 dark:bg-red-500/10 text-red-500 dark:text-red-400',
   txt:  'bg-blue-50 dark:bg-blue-500/10 text-blue-500 dark:text-blue-400',
+  md:   'bg-blue-50 dark:bg-blue-500/10 text-blue-500 dark:text-blue-400',
   docx: 'bg-indigo-50 dark:bg-indigo-500/10 text-indigo-500 dark:text-indigo-400',
 };
 
+type ModalType = 'success' | 'error' | 'warning' | 'info';
+
 export default function AdminKnowledge() {
   const [docs, setDocs] = useState<Doc[]>([]);
+  const [indexInfo, setIndexInfo] = useState<IndexInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [reindexing, setReindexing] = useState(false);
-  const [success, setSuccess] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const [title, setTitle] = useState('');
+  const [pinNew, setPinNew] = useState(false);
   const [search, setSearch] = useState('');
-  const [deleting, setDeleting] = useState<string|null>(null);
-  const [uploadErr, setUploadErr] = useState<string|null>(null);
-  const [ragStats, setRagStats] = useState<{total_chunks:number; total_docs:number} | null>(null);
-  
+  const [busyId, setBusyId] = useState<string|null>(null);
+  const replaceInput = useRef<HTMLInputElement>(null);
+  const replaceTarget = useRef<Doc | null>(null);
+
   // États pour les modales
   const [modal, setModal] = useState<{
     isOpen: boolean;
     title: string;
     message: string;
-    type: 'success' | 'error' | 'warning' | 'info';
+    type: ModalType;
     onConfirm?: () => void;
   }>({ isOpen: false, title: '', message: '', type: 'info' });
 
-  const showModal = (title: string, message: string, type: 'success' | 'error' | 'warning' | 'info' = 'info', onConfirm?: () => void) => {
+  const showModal = (title: string, message: string, type: ModalType = 'info', onConfirm?: () => void) => {
     setModal({ isOpen: true, title, message, type, onConfirm });
   };
+  const closeModal = () => setModal(prev => ({ ...prev, isOpen: false }));
 
-  const load = useCallback(() => {
+  // Applique la réponse du serveur (liste réelle des documents + état de l'index)
+  const applyState = (data: { documents?: Doc[]; index?: IndexInfo }) => {
+    if (Array.isArray(data.documents)) setDocs(data.documents);
+    if (data.index) setIndexInfo(data.index);
+  };
+
+  const load = useCallback(async () => {
     setLoading(true);
-    Promise.all([
-      fetch(`${API}/api/admin/documents`, {credentials:'include', headers:headers()})
-        .then(r=>r.json()).catch(()=>null),
-      fetch(`${API}/api/admin/stats`, {credentials:'include', headers:headers()})
-        .then(r=>r.json()).catch(()=>null),
-    ]).then(([docsData, statsData]) => {
-      if (docsData) setDocs(docsData.documents || docsData || []);
-      else {
-        // Données de démo
-        setDocs([
-          {id:'1', title:'Guide filières SUPMTI 2026', source:'PDF interne', uploaded_at:'2026-03-01', chunks_count:12, file_type:'pdf', file_size:245760},
-          {id:'2', title:'Frais de scolarité & bourses', source:'Site web', uploaded_at:'2026-03-05', chunks_count:4, file_type:'txt', file_size:51200},
-          {id:'3', title:'Débouchés professionnels ISI', source:'PDF interne', uploaded_at:'2026-03-08', chunks_count:8, file_type:'pdf', file_size:184320},
-          {id:'4', title:'Partenariats entreprises SUPMTI', source:'Brochure', uploaded_at:'2026-03-10', chunks_count:6, file_type:'docx', file_size:102400},
-        ]);
+    try {
+      const res = await fetch(`${API}/api/admin/documents`, { credentials:'include', headers:headers() });
+      if (!res.ok) {
+        setDocs([]);
+        showModal('Erreur de chargement', await errText(res), 'error');
+        return;
       }
-      if (statsData) {
-        setRagStats({
-          total_docs: statsData.total_documents || 0,
-          total_chunks: statsData.total_chunks || 0,
-        });
-      }
-    }).catch((err) => {
+      applyState(await res.json());
+    } catch (err) {
       console.error('Load error:', err);
+      setDocs([]);
       showModal('Erreur de chargement', 'Impossible de charger les documents. Vérifiez que le serveur est démarré.', 'error');
-    }).finally(()=>setLoading(false));
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(()=>{ load(); },[load]);
 
-  const handleReindex = async () => {
+  // Message affiché après une opération qui déclenche une réindexation automatique
+  const reportIndex = (okTitle: string, okMessage: string, data: { index_ok?: boolean; index_message?: string }) => {
+    if (data.index_ok === false) {
+      showModal(
+        'Enregistré, mais indexation échouée',
+        `${okMessage}\n\nL'index vectoriel n'a pas pu être reconstruit :\n${data.index_message || 'erreur inconnue'}\n\nCliquez sur "Reconstruire l'index" pour réessayer.`,
+        'warning'
+      );
+    } else {
+      showModal(okTitle, `${okMessage}\n\n${data.index_message || ''}`.trim(), 'success');
+    }
+  };
+
+  const handleReindex = () => {
     showModal(
       'Reconstruire l\'index vectoriel',
-      'Cette opération va re-parcourir tous les documents et reconstruire l\'index pour que SAMI puisse répondre avec les nouvelles informations. Cela peut prendre quelques secondes selon la taille des documents.',
+      'Tous les documents vont être relus, redécoupés en chunks, ré-encodés (embeddings) et l\'index vectoriel sera entièrement régénéré. Cela peut prendre de quelques secondes à une minute.',
       'warning',
       async () => {
-        setModal(prev => ({ ...prev, isOpen: false }));
+        closeModal();
         setReindexing(true);
         try {
-          const res = await fetch(`${API}/api/admin/reindex`, {
-            method: 'POST',
-            credentials: 'include',
-            headers: headers()
-          });
+          const res = await fetch(`${API}/api/admin/reindex`, { method:'POST', credentials:'include', headers:headers() });
           if (res.ok) {
-            showModal('✅ Index reconstruit', 'L\'index vectoriel a été reconstruit avec succès. SAMI peut maintenant utiliser les nouvelles informations.', 'success');
-            load();
+            const data = await res.json();
+            applyState(data);
+            showModal('Index reconstruit', data.message || 'L\'index vectoriel a été reconstruit avec succès.', 'success');
           } else {
-            const error = await res.text();
-            showModal('❌ Erreur', `Impossible de reconstruire l'index: ${error || 'Erreur serveur'}`, 'error');
+            showModal('Erreur', `Impossible de reconstruire l'index : ${await errText(res)}`, 'error');
           }
         } catch (error) {
           console.error('Reindex error:', error);
-          showModal('❌ Erreur', 'Impossible de contacter le serveur. Vérifiez que le backend est démarré.', 'error');
+          showModal('Erreur', 'Impossible de contacter le serveur. Vérifiez que le backend est démarré.', 'error');
         } finally {
           setReindexing(false);
         }
@@ -166,112 +197,160 @@ export default function AdminKnowledge() {
     );
   };
 
-  const handleInvalidateCache = async () => {
+  const handleInvalidateCache = () => {
     showModal(
       'Vider le cache SAMI',
-      'Cette action va vider la mémoire cache de SAMI. À la prochaine question, SAMI rechargera tous les documents et pourra répondre avec les dernières informations ajoutées.',
+      'Cette action vide la mémoire cache de SAMI (contexte, prompts, audios générés) et recharge l\'index depuis le disque. Les documents ne sont pas modifiés.',
       'info',
       async () => {
-        setModal(prev => ({ ...prev, isOpen: false }));
+        closeModal();
+        setClearing(true);
         try {
-          const res = await fetch(`${API}/api/admin/cache/invalidate`, {
-            method: 'POST',
-            credentials: 'include',
-            headers: headers()
-          });
+          const res = await fetch(`${API}/api/admin/cache/invalidate`, { method:'POST', credentials:'include', headers:headers() });
           if (res.ok) {
-            showModal('✅ Cache vidé', 'Le cache de SAMI a été vidé avec succès. Les prochaines réponses utiliseront les dernières informations.', 'success');
+            const data = await res.json();
+            showModal(
+              'Cache vidé',
+              `Le cache de SAMI a été vidé.\n\n${data.chunks_charges ?? 0} chunks rechargés · ${data.audios_supprimes ?? 0} audio(s) supprimé(s).`,
+              'success'
+            );
+            load();
           } else {
-            const error = await res.text();
-            showModal('❌ Erreur', `Impossible de vider le cache: ${error || 'Erreur serveur'}`, 'error');
+            showModal('Erreur', `Impossible de vider le cache : ${await errText(res)}`, 'error');
           }
         } catch (error) {
           console.error('Cache invalidate error:', error);
-          showModal('❌ Erreur', 'Impossible de contacter le serveur. Vérifiez que le backend est démarré.', 'error');
+          showModal('Erreur', 'Impossible de contacter le serveur. Vérifiez que le backend est démarré.', 'error');
+        } finally {
+          setClearing(false);
         }
       }
     );
   };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const input = e.target;
+    const file = input.files?.[0];
     if (!file) return;
-    if (!title.trim()) { 
-      showModal('Titre manquant', 'Veuillez renseigner un titre pour le document avant de l\'uploader.', 'warning');
-      return; 
+    if (!title.trim()) {
+      showModal('Titre manquant', 'Veuillez renseigner un titre pour le document avant de l\'ajouter.', 'warning');
+      input.value = '';
+      return;
     }
-    setUploading(true); setUploadErr(null);
+    setUploading(true);
     try {
       const fd = new FormData();
       fd.append('file', file);
-      fd.append('title', title);
+      fd.append('title', title.trim());
+      fd.append('pinned', pinNew ? 'true' : 'false');
       const res = await fetch(`${API}/api/admin/documents/upload`, {
         method:'POST', credentials:'include', headers:headers(), body:fd,
       });
-      if (!res.ok) { 
-        const errorText = await res.text();
-        showModal('Erreur d\'upload', `Impossible d'uploader le fichier: ${errorText || 'Erreur inconnue'}`, 'error');
-        return; 
+      if (!res.ok) {
+        showModal('Erreur d\'ajout', await errText(res), 'error');
+        return;
       }
-      const data = await res.json().catch(()=>({}));
-      const ext = file.name.split('.').pop()?.toLowerCase() || '';
-      const chunksCount = data.chunks_count || data.document?.chunks_count || 0;
-      
-      const newDoc: Doc = data.document || {
-        id: Date.now().toString(), 
-        title,
-        source: file.name,
-        uploaded_at: new Date().toISOString().slice(0,10),
-        chunks_count: chunksCount,
-        file_type: ext,
-        file_size: file.size,
-      };
-      setDocs(d=>[newDoc, ...d]);
+      const data = await res.json();
+      applyState(data);
+      reportIndex('Document ajouté', `"${title.trim()}" a été ajouté à la base de connaissance.`, data);
       setTitle('');
-      setSuccess(true);
-      
-      showModal(
-        '✅ Document ajouté',
-        `"${title}" a été ajouté avec succès !\n\n📊 ${chunksCount} chunks ont été créés et indexés.\n\n⚠️ N'oubliez pas de cliquer sur "Reconstruire l'index" ou "Vider le cache" pour que SAMI prenne en compte immédiatement ce document.`,
-        'success'
-      );
-      
-      setTimeout(()=>setSuccess(false), 3000);
-      setTimeout(() => load(), 1000);
-      
-    } catch (err) { 
+      setPinNew(false);
+    } catch (err) {
       console.error('Upload error:', err);
       showModal('Erreur technique', 'Impossible de joindre le serveur. Vérifiez que le backend est démarré.', 'error');
+    } finally {
+      setUploading(false);
+      input.value = '';
     }
-    finally { setUploading(false); e.target.value=''; }
   };
 
-  const handleDelete = async (id:string, title:string) => {
+  const handleDelete = (doc: Doc) => {
     showModal(
       'Confirmer la suppression',
-      `Voulez-vous vraiment supprimer le document "${title}" ?\n\nCette action est irréversible. Après suppression, pensez à reconstruire l'index pour que SAMI ne l'utilise plus.`,
-      'warning',
+      `Voulez-vous vraiment supprimer "${doc.title}" ?\n\nLe fichier sera définitivement supprimé du serveur et l'index sera reconstruit : SAMI ne pourra plus utiliser son contenu.`,
+      'error',
       async () => {
-        setModal(prev => ({ ...prev, isOpen: false }));
-        setDeleting(id);
+        closeModal();
+        setBusyId(doc.id);
         try {
-          const res = await fetch(`${API}/api/admin/documents/${id}`, {
+          const res = await fetch(`${API}/api/admin/documents/${encodeURIComponent(doc.id)}`, {
             method:'DELETE', credentials:'include', headers:headers(),
           });
           if (res.ok) {
-            setDocs(d=>d.filter(x=>x.id!==id));
-            showModal('✅ Document supprimé', `Le document a été supprimé. N'oubliez pas de reconstruire l'index.`, 'success');
-            setTimeout(() => load(), 500);
+            const data = await res.json();
+            applyState(data);
+            reportIndex('Document supprimé', `"${doc.title}" a été supprimé.`, data);
           } else {
-            showModal('❌ Erreur', 'Impossible de supprimer le document.', 'error');
+            showModal('Erreur', `Impossible de supprimer le document : ${await errText(res)}`, 'error');
           }
-        } catch (err) { 
+        } catch (err) {
           console.error('Delete error:', err);
-          showModal('❌ Erreur', 'Impossible de contacter le serveur.', 'error');
+          showModal('Erreur', 'Impossible de contacter le serveur.', 'error');
+        } finally {
+          setBusyId(null);
         }
-        finally { setDeleting(null); }
       }
     );
+  };
+
+  const askReplace = (doc: Doc) => {
+    replaceTarget.current = doc;
+    replaceInput.current?.click();
+  };
+
+  const handleReplaceFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    const doc = replaceTarget.current;
+    input.value = '';
+    if (!file || !doc) return;
+    showModal(
+      'Remplacer le document',
+      `Remplacer "${doc.title}" par le fichier "${file.name}" ?\n\nL'ancien contenu sera définitivement supprimé et l'index sera reconstruit.`,
+      'warning',
+      async () => {
+        closeModal();
+        setBusyId(doc.id);
+        try {
+          const fd = new FormData();
+          fd.append('file', file);
+          const res = await fetch(`${API}/api/admin/documents/${encodeURIComponent(doc.id)}/replace`, {
+            method:'POST', credentials:'include', headers:headers(), body:fd,
+          });
+          if (res.ok) {
+            const data = await res.json();
+            applyState(data);
+            reportIndex('Document remplacé', `"${doc.title}" a été remplacé par "${file.name}".`, data);
+          } else {
+            showModal('Erreur', `Impossible de remplacer le document : ${await errText(res)}`, 'error');
+          }
+        } catch (err) {
+          console.error('Replace error:', err);
+          showModal('Erreur', 'Impossible de contacter le serveur.', 'error');
+        } finally {
+          setBusyId(null);
+        }
+      }
+    );
+  };
+
+  const togglePin = async (doc: Doc) => {
+    setBusyId(doc.id);
+    try {
+      const h = new Headers(headers());
+      h.set('Content-Type', 'application/json');
+      const res = await fetch(`${API}/api/admin/documents/${encodeURIComponent(doc.id)}`, {
+        method:'PATCH', credentials:'include', headers:h,
+        body: JSON.stringify({ pinned: !doc.pinned }),
+      });
+      if (res.ok) applyState(await res.json());
+      else showModal('Erreur', await errText(res), 'error');
+    } catch (err) {
+      console.error('Pin error:', err);
+      showModal('Erreur', 'Impossible de contacter le serveur.', 'error');
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const filtered = docs.filter(d=>
@@ -280,51 +359,68 @@ export default function AdminKnowledge() {
     (d.source||'').toLowerCase().includes(search.toLowerCase())
   );
 
-  const totalChunks = docs.reduce((s,d)=>s+(d.chunks_count||0), 0);
+  const totalChunks = indexInfo?.total_chunks ?? docs.reduce((s,d)=>s+(d.chunks_count||0), 0);
+  const indexAJour = indexInfo ? indexInfo.a_jour : true;
+  const working = uploading || reindexing || busyId !== null;
 
   return (
     <div className="p-8 bg-gray-50 dark:bg-slate-900 min-h-full">
       {/* Modal */}
       <Modal
         isOpen={modal.isOpen}
-        onClose={() => setModal(prev => ({ ...prev, isOpen: false }))}
+        onClose={closeModal}
         title={modal.title}
         message={modal.message}
         type={modal.type}
         onConfirm={modal.onConfirm}
       />
 
+      {/* Input fichier partagé pour "Remplacer" */}
+      <input ref={replaceInput} type="file" accept=".pdf,.txt,.docx,.md" className="hidden" onChange={handleReplaceFile}/>
+
       {/* Header */}
-      <div className="flex items-center justify-between mb-8">
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-8">
         <div>
           <div className="flex items-center gap-3 mb-1">
             <div className="w-2 h-6 bg-cyan-500 rounded-full"/>
             <h1 className="text-2xl font-black text-gray-900 dark:text-white">Base de Connaissance RAG</h1>
           </div>
-          <div className="flex items-center gap-3 ml-5">
+          <div className="flex flex-wrap items-center gap-3 ml-5">
             <span className="px-2.5 py-1 rounded-full bg-cyan-50 dark:bg-cyan-500/10 border border-cyan-200 dark:border-cyan-500/20 text-cyan-600 dark:text-cyan-400 text-xs font-bold">
-              {docs.length} documents
+              {docs.length} document{docs.length>1?'s':''}
             </span>
             <span className="px-2.5 py-1 rounded-full bg-purple-50 dark:bg-purple-500/10 border border-purple-200 dark:border-purple-500/20 text-purple-600 dark:text-purple-400 text-xs font-bold">
               {totalChunks} chunks indexés
             </span>
+            {!loading && (
+              <span className={cn("px-2.5 py-1 rounded-full border text-xs font-bold",
+                indexAJour
+                  ? "bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20 text-emerald-600 dark:text-emerald-400"
+                  : "bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/20 text-amber-600 dark:text-amber-400"
+              )}>
+                {indexAJour ? 'Index à jour' : 'Index à reconstruire'}
+                {indexInfo?.derniere_indexation ? ` · ${indexInfo.derniere_indexation.replace('T',' ').slice(0,16)}` : ''}
+              </span>
+            )}
           </div>
         </div>
         <div className="flex gap-3">
-          <button 
-            onClick={handleInvalidateCache} 
-            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-500/20 text-sm font-semibold transition-all shadow-sm"
+          <button
+            onClick={handleInvalidateCache}
+            disabled={clearing || working}
+            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-500/20 text-sm font-semibold transition-all shadow-sm disabled:opacity-50"
             title="Vider le cache mémoire de SAMI"
           >
-            <Zap size={14}/> Vider le cache
+            {clearing ? <Loader2 size={14} className="animate-spin"/> : <Zap size={14}/>} Vider le cache
           </button>
-          <button 
-            onClick={handleReindex} 
-            disabled={reindexing}
+          <button
+            onClick={handleReindex}
+            disabled={working}
             className="flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200 dark:border-indigo-500/20 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-500/20 text-sm font-semibold transition-all shadow-sm disabled:opacity-50"
+            title="Régénérer chunks, embeddings et base vectorielle"
           >
             {reindexing ? <Loader2 size={14} className="animate-spin"/> : <Brain size={14}/>}
-            {reindexing ? 'Reconstruction...' : 'Reconstruire index'}
+            {reindexing ? 'Reconstruction...' : 'Reconstruire l\'index'}
           </button>
           <button onClick={load} className="flex items-center gap-2 px-4 py-2 rounded-xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-500 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white text-sm font-semibold transition-all shadow-sm">
             <RefreshCw size={14} className={loading?'animate-spin':''}/> Actualiser
@@ -334,67 +430,60 @@ export default function AdminKnowledge() {
 
       {/* Alert info */}
       <div className="mb-6 p-4 rounded-xl bg-gradient-to-r from-blue-50 to-indigo-50 dark:from-blue-500/10 dark:to-indigo-500/10 border border-blue-200 dark:border-blue-500/20">
-        <div className="flex items-center gap-3">
-          <Brain size={20} className="text-blue-600 dark:text-blue-400 shrink-0" />
+        <div className="flex items-start gap-3">
+          <Brain size={20} className="text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
           <div className="flex-1">
             <p className="text-sm font-semibold text-blue-800 dark:text-blue-300">
-              📌 Comment fonctionne l&apos;indexation ?
+              Comment fonctionne la base de connaissance ?
             </p>
             <p className="text-xs text-blue-700 dark:text-blue-400 mt-1">
-              Après chaque ajout ou suppression de document, cliquez sur <strong className="font-bold">"Reconstruire l'index"</strong> ou <strong className="font-bold">"Vider le cache"</strong> pour que SAMI prenne en compte immédiatement les changements.
+              Cette liste montre <strong className="font-bold">tous les fichiers réellement utilisés par SAMI</strong>, y compris le fichier initial.
+              Après chaque ajout, remplacement ou suppression, l'index (chunks, embeddings, base vectorielle) est <strong className="font-bold">reconstruit automatiquement</strong>.
+              Un document marqué <strong className="font-bold">Principal</strong> est envoyé en entier à SAMI à chaque question ; les autres sont consultés par recherche vectorielle.
             </p>
           </div>
         </div>
       </div>
 
       {/* Upload zone */}
-      <div className={cn(
-        "mb-8 p-6 rounded-2xl bg-white dark:bg-slate-800/50 border-2 border-dashed transition-all",
-        uploadErr
-          ? "border-red-300 dark:border-red-700"
-          : success
-            ? "border-emerald-300 dark:border-emerald-700"
-            : "border-gray-200 dark:border-slate-600 hover:border-[#006666] dark:hover:border-[#006666]"
-      )}>
+      <div className="mb-8 p-6 rounded-2xl bg-white dark:bg-slate-800/50 border-2 border-dashed border-gray-200 dark:border-slate-600 hover:border-[#006666] dark:hover:border-[#006666] transition-all">
         <div className="flex items-center gap-3 mb-4">
-          <div className={cn("w-10 h-10 rounded-xl flex items-center justify-center transition-all",
-            success ? "bg-emerald-50 dark:bg-emerald-500/10" : "bg-[#006666]/10")}>
-            {success
-              ? <CheckCircle2 size={18} className="text-emerald-500"/>
-              : <Upload size={18} className="text-[#006666]"/>
-            }
+          <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-[#006666]/10">
+            <Upload size={18} className="text-[#006666]"/>
           </div>
           <div className="flex-1">
-            <h3 className="text-sm font-black text-gray-900 dark:text-white">
-              {success ? 'Document ajouté avec succès !' : 'Ajouter un document à la base RAG'}
-            </h3>
+            <h3 className="text-sm font-black text-gray-900 dark:text-white">Ajouter un document à la base RAG</h3>
             <p className="text-[10px] text-gray-400 dark:text-slate-500">
-              PDF, TXT, DOCX · Le document sera découpé en chunks et indexé vectoriellement
+              PDF, DOCX, TXT · 10 Mo max · Le document est découpé en chunks et indexé automatiquement
             </p>
           </div>
         </div>
 
-        <div className="flex gap-3">
+        <div className="flex flex-wrap gap-3">
           <input
-            value={title} onChange={e=>{ setTitle(e.target.value); setUploadErr(null); }}
+            value={title} onChange={e=>setTitle(e.target.value)}
             placeholder="Titre du document (ex: Guide filières SUPMTI 2026)…"
-            className="flex-1 px-4 py-2.5 bg-gray-50 dark:bg-slate-700 border border-gray-200 dark:border-slate-600 rounded-xl text-gray-900 dark:text-white text-sm placeholder:text-gray-400 dark:placeholder:text-slate-500 outline-none focus:border-[#006666] transition-all"
+            className="flex-1 min-w-[240px] px-4 py-2.5 bg-gray-50 dark:bg-slate-700 border border-gray-200 dark:border-slate-600 rounded-xl text-gray-900 dark:text-white text-sm placeholder:text-gray-400 dark:placeholder:text-slate-500 outline-none focus:border-[#006666] transition-all"
           />
           <label className={cn(
             "flex items-center gap-2 px-5 py-2.5 rounded-xl font-bold text-sm cursor-pointer transition-all shadow-sm shrink-0",
-            uploading
+            working
               ? "bg-gray-100 dark:bg-slate-700 text-gray-400 cursor-not-allowed"
               : "bg-[#006666] text-white hover:bg-[#004d4d] shadow-[#006666]/20"
           )}>
             {uploading ? <Loader2 size={15} className="animate-spin"/> : <Plus size={15}/>}
-            {uploading ? 'Indexation…' : 'Ajouter PDF/TXT'}
-            <input type="file" accept=".pdf,.txt,.docx" className="hidden" onChange={handleUpload} disabled={uploading}/>
+            {uploading ? 'Indexation…' : 'Choisir un fichier'}
+            <input type="file" accept=".pdf,.txt,.docx,.md" className="hidden" onChange={handleUpload} disabled={working}/>
           </label>
         </div>
+        <label className="flex items-center gap-2 mt-3 text-xs text-gray-600 dark:text-slate-300 cursor-pointer w-fit">
+          <input type="checkbox" checked={pinNew} onChange={e=>setPinNew(e.target.checked)} className="accent-[#006666]"/>
+          Document principal (envoyé en entier à SAMI à chaque question — à réserver au document de référence)
+        </label>
         {uploading && (
           <div className="flex items-center gap-2 mt-3 text-xs text-[#006666] font-medium animate-pulse">
             <Loader2 size={12} className="animate-spin"/>
-            Découpage en chunks et indexation vectorielle en cours…
+            Extraction du texte, découpage en chunks et indexation vectorielle en cours…
           </div>
         )}
       </div>
@@ -423,7 +512,7 @@ export default function AdminKnowledge() {
             <Database size={32} className="text-gray-300 dark:text-slate-600"/>
           </div>
           <p className="text-gray-700 dark:text-slate-300 font-black text-lg mb-1">Base RAG vide</p>
-          <p className="text-gray-400 dark:text-slate-500 text-sm">Ajoutez des documents PDF ou TXT pour alimenter SAMI</p>
+          <p className="text-gray-400 dark:text-slate-500 text-sm">Ajoutez des documents PDF, DOCX ou TXT pour alimenter SAMI</p>
         </div>
       ) : filtered.length === 0 ? (
         <div className="text-center py-12 text-gray-400 dark:text-slate-500">
@@ -433,45 +522,88 @@ export default function AdminKnowledge() {
       ) : (
         <div className="space-y-3">
           {filtered.map(doc => {
-            const ext = doc.file_type || doc.source?.split('.').pop()?.toLowerCase() || 'pdf';
-            const tc = TYPE_COLORS[ext] || TYPE_COLORS.pdf;
+            const ext = (doc.file_type || 'txt').toLowerCase();
+            const tc = TYPE_COLORS[ext] || TYPE_COLORS.txt;
+            const busy = busyId === doc.id;
             return (
-              <div key={doc.id} className="group flex items-center gap-4 p-5 rounded-2xl bg-white dark:bg-slate-800/50 border border-gray-100 dark:border-slate-700 hover:border-cyan-200 dark:hover:border-cyan-700/40 hover:shadow-md transition-all">
+              <div key={doc.id} className={cn(
+                "flex items-center gap-4 p-5 rounded-2xl bg-white dark:bg-slate-800/50 border hover:shadow-md transition-all",
+                doc.pinned
+                  ? "border-[#006666]/40 dark:border-[#006666]/60"
+                  : "border-gray-100 dark:border-slate-700 hover:border-cyan-200 dark:hover:border-cyan-700/40"
+              )}>
                 <div className={cn("w-11 h-11 rounded-xl flex items-center justify-center shrink-0 font-black text-[10px]", tc)}>
                   {ext.toUpperCase()}
                 </div>
                 <div className="flex-1 min-w-0">
-                  <p className="font-black text-gray-900 dark:text-white text-sm truncate">{doc.title}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="font-black text-gray-900 dark:text-white text-sm truncate">{doc.title}</p>
+                    {doc.pinned && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#006666]/10 text-[#006666] dark:text-teal-300 border border-[#006666]/20">
+                        Principal
+                      </span>
+                    )}
+                    {doc.systeme && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-gray-100 dark:bg-slate-700 text-gray-500 dark:text-slate-300 border border-gray-200 dark:border-slate-600">
+                        Fichier initial
+                      </span>
+                    )}
+                  </div>
                   <div className="flex flex-wrap items-center gap-2 mt-1.5">
-                    {doc.source && (
-                      <span className="text-xs text-gray-400 dark:text-slate-500 truncate max-w-[150px]">{doc.source}</span>
+                    {doc.source && doc.source !== doc.title && (
+                      <span className="text-xs text-gray-400 dark:text-slate-500 truncate max-w-[220px]">{doc.source}</span>
                     )}
                     {doc.uploaded_at && (
-                      <span className="text-[10px] text-gray-300 dark:text-slate-600 border-l border-gray-200 dark:border-slate-700 pl-2">
+                      <span className="text-[10px] text-gray-400 dark:text-slate-500">
                         {doc.uploaded_at.slice(0,10)}
                       </span>
                     )}
-                    {doc.chunks_count != null && (
-                      <span className={cn("px-2 py-0.5 rounded-full text-[10px] font-bold border",
-                        doc.chunks_count > 0
-                          ? "bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-100 dark:border-emerald-500/20"
-                          : "bg-yellow-50 dark:bg-yellow-500/10 text-yellow-600 dark:text-yellow-400 border-yellow-100 dark:border-yellow-500/20"
-                      )}>
-                        {doc.chunks_count > 0 ? `✓ ${doc.chunks_count} chunks` : '⏳ Indexation…'}
-                      </span>
-                    )}
-                    {doc.file_size && (
-                      <span className="text-[10px] text-gray-300 dark:text-slate-600">
-                        {(doc.file_size/1024).toFixed(0)} Ko
+                    <span className={cn("px-2 py-0.5 rounded-full text-[10px] font-bold border",
+                      doc.etat === 'indexe'
+                        ? "bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-100 dark:border-emerald-500/20"
+                        : doc.etat === 'vide'
+                          ? "bg-gray-50 dark:bg-slate-700 text-gray-500 dark:text-slate-300 border-gray-200 dark:border-slate-600"
+                          : "bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-100 dark:border-amber-500/20"
+                    )}>
+                      {doc.etat === 'indexe'
+                        ? `✓ ${doc.chunks_count ?? 0} chunks`
+                        : doc.etat === 'vide'
+                          ? 'Fichier vide'
+                          : 'À réindexer'}
+                    </span>
+                    {doc.file_size != null && (
+                      <span className="text-[10px] text-gray-400 dark:text-slate-500">
+                        {Math.max(1, Math.round(doc.file_size/1024))} Ko
                       </span>
                     )}
                   </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button onClick={() => handleDelete(doc.id, doc.title)} disabled={deleting===doc.id}
-                    className="p-2 rounded-xl opacity-0 group-hover:opacity-100 hover:bg-red-50 dark:hover:bg-red-950/30 text-gray-300 dark:text-slate-500 hover:text-red-500 transition-all disabled:opacity-50">
-                    {deleting===doc.id ? <Loader2 size={15} className="animate-spin"/> : <Trash2 size={15}/>}
-                  </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {busy ? (
+                    <Loader2 size={16} className="animate-spin text-[#006666] mx-3"/>
+                  ) : (
+                    <>
+                      <button onClick={() => togglePin(doc)} disabled={working}
+                        title={doc.pinned ? 'Ne plus envoyer en entier à SAMI' : 'Définir comme document principal'}
+                        className={cn("p-2 rounded-xl transition-all disabled:opacity-40",
+                          doc.pinned
+                            ? "text-[#006666] dark:text-teal-300 bg-[#006666]/10 hover:bg-[#006666]/20"
+                            : "text-gray-400 dark:text-slate-500 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-[#006666]"
+                        )}>
+                        <Pin size={15}/>
+                      </button>
+                      <button onClick={() => askReplace(doc)} disabled={working}
+                        title="Remplacer par un nouveau fichier"
+                        className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-gray-500 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-[#006666] transition-all disabled:opacity-40">
+                        <RefreshCw size={13}/> Remplacer
+                      </button>
+                      <button onClick={() => handleDelete(doc)} disabled={working}
+                        title="Supprimer ce document"
+                        className="p-2 rounded-xl text-gray-400 dark:text-slate-500 hover:bg-red-50 dark:hover:bg-red-950/30 hover:text-red-500 transition-all disabled:opacity-40">
+                        <Trash2 size={15}/>
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             );
