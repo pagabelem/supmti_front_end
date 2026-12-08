@@ -2,7 +2,7 @@
 // src/app/admin/knowledge/page.tsx
 'use client';
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { Database, Upload, Trash2, Loader2, Plus, CheckCircle2, Search, RefreshCw, X, AlertCircle, Brain, Zap, Info, XCircle, Pin } from 'lucide-react';
+import { Database, Upload, Trash2, Loader2, Plus, CheckCircle2, Search, RefreshCw, X, AlertCircle, Brain, Zap, Info, XCircle, Pin, Eye, Download } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
@@ -115,6 +115,8 @@ export default function AdminKnowledge() {
   const [busyId, setBusyId] = useState<string|null>(null);
   const replaceInput = useRef<HTMLInputElement>(null);
   const replaceTarget = useRef<Doc | null>(null);
+  // Aperçu du contenu d'un document
+  const [viewer, setViewer] = useState<{ doc: Doc; content: string | null } | null>(null);
 
   // États pour les modales
   const [modal, setModal] = useState<{
@@ -293,6 +295,36 @@ export default function AdminKnowledge() {
     );
   };
 
+  const handleView = async (doc: Doc) => {
+    setViewer({ doc, content: null });
+    try {
+      const res = await fetch(`${API}/api/admin/documents/${encodeURIComponent(doc.id)}/content`, {
+        credentials:'include', headers:headers(),
+      });
+      if (!res.ok) {
+        setViewer(null);
+        showModal('Erreur', `Impossible d'ouvrir le document : ${await errText(res)}`, 'error');
+        return;
+      }
+      const data = await res.json();
+      setViewer({ doc, content: String(data.content ?? '') });
+    } catch (err) {
+      console.error('View error:', err);
+      setViewer(null);
+      showModal('Erreur', 'Impossible de contacter le serveur.', 'error');
+    }
+  };
+
+  const downloadViewer = () => {
+    if (!viewer || viewer.content === null) return;
+    const url = URL.createObjectURL(new Blob([viewer.content], { type: 'text/plain;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (viewer.doc.filename || viewer.doc.id).replace(/\.pdf$/i, '.txt');
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const askReplace = (doc: Doc) => {
     replaceTarget.current = doc;
     replaceInput.current?.click();
@@ -374,6 +406,42 @@ export default function AdminKnowledge() {
         type={modal.type}
         onConfirm={modal.onConfirm}
       />
+
+      {/* Aperçu du contenu d'un document */}
+      {viewer && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" onClick={() => setViewer(null)}>
+          <div className="w-full max-w-4xl max-h-[85vh] flex flex-col rounded-2xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 shadow-2xl" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center gap-3 p-5 border-b border-gray-100 dark:border-slate-700">
+              <div className="flex-1 min-w-0">
+                <h3 className="text-base font-black text-gray-900 dark:text-white truncate">{viewer.doc.title}</h3>
+                <p className="text-[11px] text-gray-400 dark:text-slate-500 truncate">
+                  {viewer.doc.filename || viewer.doc.id}
+                  {viewer.content !== null ? ` · ${viewer.content.length.toLocaleString('fr-FR')} caractères` : ''}
+                </p>
+              </div>
+              <button onClick={downloadViewer} disabled={viewer.content === null}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-gray-600 dark:text-slate-300 bg-gray-100 dark:bg-slate-700 hover:bg-gray-200 dark:hover:bg-slate-600 transition-all disabled:opacity-40">
+                <Download size={13}/> Télécharger
+              </button>
+              <button onClick={() => setViewer(null)} title="Fermer"
+                className="p-2 rounded-xl text-gray-400 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-gray-700 dark:hover:text-white transition-all">
+                <X size={16}/>
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-5">
+              {viewer.content === null ? (
+                <div className="flex items-center justify-center gap-3 h-32 text-gray-400 dark:text-slate-400">
+                  <Loader2 size={18} className="animate-spin"/> Chargement du contenu…
+                </div>
+              ) : viewer.content.trim() === '' ? (
+                <p className="text-sm text-gray-400 dark:text-slate-500 text-center py-10">Ce fichier est vide.</p>
+              ) : (
+                <pre className="text-xs leading-relaxed text-gray-700 dark:text-slate-200 whitespace-pre-wrap break-words font-mono">{viewer.content}</pre>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Input fichier partagé pour "Remplacer" */}
       <input ref={replaceInput} type="file" accept=".pdf,.txt,.docx,.md" className="hidden" onChange={handleReplaceFile}/>
@@ -591,6 +659,11 @@ export default function AdminKnowledge() {
                             : "text-gray-400 dark:text-slate-500 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-[#006666]"
                         )}>
                         <Pin size={15}/>
+                      </button>
+                      <button onClick={() => handleView(doc)}
+                        title="Voir le contenu du document"
+                        className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-gray-500 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-[#006666] transition-all">
+                        <Eye size={13}/> Voir
                       </button>
                       <button onClick={() => askReplace(doc)} disabled={working}
                         title="Remplacer par un nouveau fichier"
