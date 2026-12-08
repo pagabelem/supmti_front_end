@@ -2,7 +2,7 @@
 // src/app/admin/knowledge/page.tsx
 'use client';
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { Database, Upload, Trash2, Loader2, Plus, CheckCircle2, Search, RefreshCw, X, AlertCircle, Brain, Zap, Info, XCircle, Pin, Eye, Download, Power } from 'lucide-react';
+import { Database, Upload, Trash2, Loader2, Plus, CheckCircle2, Search, RefreshCw, X, AlertCircle, Brain, Zap, Info, XCircle, Pin, Eye, Download, Pencil, Save, FilePlus } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000';
@@ -21,8 +21,6 @@ interface IndexInfo {
   total_documents: number; total_chunks: number;
   derniere_indexation?: string | null; a_jour: boolean;
 }
-
-interface Integre { actif: boolean; chars: number; }
 
 // Extrait le message d'erreur renvoyé par l'API ({detail: "..."} ou {error: "..."})
 async function errText(res: Response): Promise<string> {
@@ -119,9 +117,12 @@ export default function AdminKnowledge() {
   const replaceTarget = useRef<Doc | null>(null);
   // Aperçu du contenu d'un document
   const [viewer, setViewer] = useState<{ doc: Doc; content: string | null } | null>(null);
-  // Données intégrées au code (academic_config.py), envoyées à SAMI à chaque question
-  const [integre, setIntegre] = useState<Integre | null>(null);
-  const [integreBusy, setIntegreBusy] = useState(false);
+  // Édition du texte (document existant ou nouveau document)
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftPinned, setDraftPinned] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   // États pour les modales
   const [modal, setModal] = useState<{
@@ -138,8 +139,7 @@ export default function AdminKnowledge() {
   const closeModal = () => setModal(prev => ({ ...prev, isOpen: false }));
 
   // Applique la réponse du serveur (liste réelle des documents + état de l'index)
-  const applyState = (data: { documents?: Doc[]; index?: IndexInfo; integre?: Integre }) => {
-    if (data.integre) setIntegre(data.integre);
+  const applyState = (data: { documents?: Doc[]; index?: IndexInfo }) => {
     if (Array.isArray(data.documents)) setDocs(data.documents);
     if (data.index) setIndexInfo(data.index);
   };
@@ -301,66 +301,67 @@ export default function AdminKnowledge() {
     );
   };
 
-  const INTEGRE_DOC: Doc = { id: 'academic_config.py', filename: 'donnees_integrees.txt', title: 'Données intégrées au code (academic_config.py)' };
+  const closeViewer = () => { setViewer(null); setEditing(false); setSaving(false); };
 
-  const viewIntegre = async () => {
-    setViewer({ doc: INTEGRE_DOC, content: null });
-    try {
-      const res = await fetch(`${API}/api/admin/contexte-integre`, { credentials:'include', headers:headers() });
-      if (!res.ok) {
-        setViewer(null);
-        showModal('Erreur', await errText(res), 'error');
-        return;
-      }
-      const data = await res.json();
-      setViewer({ doc: INTEGRE_DOC, content: String(data.content ?? '') });
-    } catch (err) {
-      console.error('View error:', err);
-      setViewer(null);
-      showModal('Erreur', 'Impossible de contacter le serveur.', 'error');
-    }
+  // Un document est modifiable en ligne s'il est stocké en texte et que son fichier existe
+  const canEdit = (doc: Doc) => doc.id === '' || ((doc.filename || doc.id).toLowerCase().endsWith('.txt') && doc.etat !== 'orphelin');
+
+  const startEdit = () => {
+    if (!viewer || viewer.content === null) return;
+    setDraft(viewer.content);
+    setDraftTitle(viewer.doc.title);
+    setDraftPinned(!!viewer.doc.pinned);
+    setEditing(true);
   };
 
-  const setIntegreActif = async (actif: boolean) => {
-    setIntegreBusy(true);
+  const openNew = () => {
+    setViewer({ doc: { id: '', title: '' }, content: '' });
+    setDraft('');
+    setDraftTitle('');
+    setDraftPinned(false);
+    setEditing(true);
+  };
+
+  const saveDraft = async () => {
+    if (!viewer) return;
+    const isNew = viewer.doc.id === '';
+    if (!draftTitle.trim()) { showModal('Titre manquant', 'Veuillez renseigner un titre.', 'warning'); return; }
+    if (draft.trim().length < 20) { showModal('Contenu trop court', 'Le contenu doit faire au moins 20 caractères.', 'warning'); return; }
+    setSaving(true);
     try {
       const h = new Headers(headers());
       h.set('Content-Type', 'application/json');
-      const res = await fetch(`${API}/api/admin/contexte-integre`, {
-        method:'PATCH', credentials:'include', headers:h, body: JSON.stringify({ actif }),
-      });
-      if (res.ok) {
-        applyState(await res.json());
-        showModal(
-          actif ? 'Données intégrées réactivées' : 'Données intégrées désactivées',
-          actif
-            ? 'SAMI reçoit de nouveau ces informations à chaque question.'
-            : 'SAMI ne reçoit plus ces informations. Il répond désormais uniquement à partir de vos documents (document principal + recherche vectorielle).',
-          'success'
-        );
-      } else {
-        showModal('Erreur', await errText(res), 'error');
+      const res = isNew
+        ? await fetch(`${API}/api/admin/documents/text`, {
+            method:'POST', credentials:'include', headers:h,
+            body: JSON.stringify({ title: draftTitle.trim(), content: draft, pinned: draftPinned }),
+          })
+        : await fetch(`${API}/api/admin/documents/${encodeURIComponent(viewer.doc.id)}/content`, {
+            method:'PUT', credentials:'include', headers:h,
+            body: JSON.stringify({ title: draftTitle.trim(), content: draft }),
+          });
+      if (!res.ok) {
+        showModal('Erreur', `Impossible d'enregistrer : ${await errText(res)}`, 'error');
+        return;
       }
+      const data = await res.json();
+      applyState(data);
+      closeViewer();
+      reportIndex(
+        isNew ? 'Document créé' : 'Document modifié',
+        isNew ? `"${draftTitle.trim()}" a été ajouté à la base de connaissance.` : `"${draftTitle.trim()}" a été enregistré.`,
+        data
+      );
     } catch (err) {
-      console.error('Integre error:', err);
+      console.error('Save error:', err);
       showModal('Erreur', 'Impossible de contacter le serveur.', 'error');
     } finally {
-      setIntegreBusy(false);
+      setSaving(false);
     }
   };
 
-  const toggleIntegre = () => {
-    if (!integre) return;
-    if (!integre.actif) { setIntegreActif(true); return; }
-    showModal(
-      'Désactiver les données intégrées',
-      'Ces informations (école, contacts, frais, bourses, filières, admission) sont écrites dans le code et envoyées à SAMI à chaque question.\n\nSi vous les désactivez, SAMI ne s\'appuiera plus que sur vos documents : vérifiez qu\'un document principal contient ces informations à jour.\n\nVous pourrez les réactiver à tout moment.',
-      'warning',
-      () => { closeModal(); setIntegreActif(false); }
-    );
-  };
-
   const handleView = async (doc: Doc) => {
+    setEditing(false);
     setViewer({ doc, content: null });
     try {
       const res = await fetch(`${API}/api/admin/documents/${encodeURIComponent(doc.id)}/content`, {
@@ -472,29 +473,50 @@ export default function AdminKnowledge() {
         onConfirm={modal.onConfirm}
       />
 
-      {/* Aperçu du contenu d'un document */}
+      {/* Aperçu / édition du contenu d'un document */}
       {viewer && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" onClick={() => setViewer(null)}>
-          <div className="w-full max-w-4xl max-h-[85vh] flex flex-col rounded-2xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 shadow-2xl" onClick={e => e.stopPropagation()}>
+        <div className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" onClick={() => { if (!editing) closeViewer(); }}>
+          <div className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-2xl bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 shadow-2xl" onClick={e => e.stopPropagation()}>
             <div className="flex items-center gap-3 p-5 border-b border-gray-100 dark:border-slate-700">
               <div className="flex-1 min-w-0">
-                <h3 className="text-base font-black text-gray-900 dark:text-white truncate">{viewer.doc.title}</h3>
-                <p className="text-[11px] text-gray-400 dark:text-slate-500 truncate">
-                  {viewer.doc.filename || viewer.doc.id}
-                  {viewer.content !== null ? ` · ${viewer.content.length.toLocaleString('fr-FR')} caractères` : ''}
-                </p>
+                {editing ? (
+                  <input value={draftTitle} onChange={e => setDraftTitle(e.target.value)} placeholder="Titre du document…"
+                    className="w-full px-3 py-2 bg-gray-50 dark:bg-slate-700 border border-gray-200 dark:border-slate-600 rounded-xl text-gray-900 dark:text-white text-sm font-bold outline-none focus:border-[#006666]"/>
+                ) : (
+                  <>
+                    <h3 className="text-base font-black text-gray-900 dark:text-white truncate">{viewer.doc.title}</h3>
+                    <p className="text-[11px] text-gray-400 dark:text-slate-500 truncate">
+                      {viewer.doc.filename || viewer.doc.id}
+                      {viewer.content !== null ? ` · ${viewer.content.length.toLocaleString('fr-FR')} caractères` : ''}
+                    </p>
+                  </>
+                )}
               </div>
-              <button onClick={downloadViewer} disabled={viewer.content === null}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-gray-600 dark:text-slate-300 bg-gray-100 dark:bg-slate-700 hover:bg-gray-200 dark:hover:bg-slate-600 transition-all disabled:opacity-40">
-                <Download size={13}/> Télécharger
-              </button>
-              <button onClick={() => setViewer(null)} title="Fermer"
-                className="p-2 rounded-xl text-gray-400 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-gray-700 dark:hover:text-white transition-all">
-                <X size={16}/>
-              </button>
+              {!editing && canEdit(viewer.doc) && (
+                <button onClick={startEdit} disabled={viewer.content === null}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-white bg-[#006666] hover:bg-[#004d4d] transition-all disabled:opacity-40">
+                  <Pencil size={13}/> Modifier
+                </button>
+              )}
+              {!editing && (
+                <button onClick={downloadViewer} disabled={viewer.content === null}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-gray-600 dark:text-slate-300 bg-gray-100 dark:bg-slate-700 hover:bg-gray-200 dark:hover:bg-slate-600 transition-all disabled:opacity-40">
+                  <Download size={13}/> Télécharger
+                </button>
+              )}
+              {!editing && (
+                <button onClick={closeViewer} title="Fermer"
+                  className="p-2 rounded-xl text-gray-400 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-gray-700 dark:hover:text-white transition-all">
+                  <X size={16}/>
+                </button>
+              )}
             </div>
             <div className="flex-1 overflow-auto p-5">
-              {viewer.content === null ? (
+              {editing ? (
+                <textarea value={draft} onChange={e => setDraft(e.target.value)} spellCheck={false}
+                  placeholder="Saisissez ou collez ici les informations que SAMI doit connaître…"
+                  className="w-full h-[55vh] p-4 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-600 rounded-xl text-xs leading-relaxed text-gray-800 dark:text-slate-100 font-mono outline-none focus:border-[#006666] resize-none"/>
+              ) : viewer.content === null ? (
                 <div className="flex items-center justify-center gap-3 h-32 text-gray-400 dark:text-slate-400">
                   <Loader2 size={18} className="animate-spin"/> Chargement du contenu…
                 </div>
@@ -504,6 +526,28 @@ export default function AdminKnowledge() {
                 <pre className="text-xs leading-relaxed text-gray-700 dark:text-slate-200 whitespace-pre-wrap break-words font-mono">{viewer.content}</pre>
               )}
             </div>
+            {editing && (
+              <div className="flex flex-wrap items-center gap-3 p-5 border-t border-gray-100 dark:border-slate-700">
+                {viewer.doc.id === '' ? (
+                  <label className="flex items-center gap-2 text-xs text-gray-600 dark:text-slate-300 cursor-pointer">
+                    <input type="checkbox" checked={draftPinned} onChange={e => setDraftPinned(e.target.checked)} className="accent-[#006666]"/>
+                    Document principal (envoyé en entier à SAMI)
+                  </label>
+                ) : (
+                  <span className="text-[11px] text-gray-400 dark:text-slate-500">{draft.length.toLocaleString('fr-FR')} caractères · l'index sera reconstruit à l'enregistrement</span>
+                )}
+                <div className="flex-1"/>
+                <button onClick={() => { if (viewer.doc.id === '') closeViewer(); else setEditing(false); }} disabled={saving}
+                  className="px-4 py-2 rounded-xl bg-gray-100 dark:bg-slate-700 text-gray-600 dark:text-gray-300 text-sm font-medium hover:bg-gray-200 dark:hover:bg-slate-600 transition-all disabled:opacity-50">
+                  Annuler
+                </button>
+                <button onClick={saveDraft} disabled={saving}
+                  className="flex items-center gap-2 px-4 py-2 rounded-xl bg-[#006666] text-white text-sm font-bold hover:bg-[#004d4d] transition-all disabled:opacity-50">
+                  {saving ? <Loader2 size={14} className="animate-spin"/> : <Save size={14}/>}
+                  {saving ? 'Enregistrement…' : 'Enregistrer'}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -570,53 +614,13 @@ export default function AdminKnowledge() {
               Comment fonctionne la base de connaissance ?
             </p>
             <p className="text-xs text-blue-700 dark:text-blue-400 mt-1">
-              Cette liste montre <strong className="font-bold">tous les fichiers réellement utilisés par SAMI</strong>, y compris le fichier initial.
+              Cette liste montre <strong className="font-bold">tous les fichiers réellement utilisés par SAMI</strong>, sans exception : plus aucune information n'est cachée dans le code. Chaque document peut être consulté, modifié, remplacé ou supprimé.
               Après chaque ajout, remplacement ou suppression, l'index (chunks, embeddings, base vectorielle) est <strong className="font-bold">reconstruit automatiquement</strong>.
               Un document marqué <strong className="font-bold">Principal</strong> est envoyé en entier à SAMI à chaque question ; les autres sont consultés par recherche vectorielle.
             </p>
           </div>
         </div>
       </div>
-
-      {/* Données intégrées au code */}
-      {integre && (
-        <div className={cn("mb-6 flex flex-wrap items-center gap-4 p-5 rounded-2xl bg-white dark:bg-slate-800/50 border",
-          integre.actif ? "border-amber-300 dark:border-amber-500/40" : "border-gray-200 dark:border-slate-700 opacity-80")}>
-          <div className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0 font-black text-[10px] bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400">
-            CODE
-          </div>
-          <div className="flex-1 min-w-[240px]">
-            <div className="flex flex-wrap items-center gap-2">
-              <p className="font-black text-gray-900 dark:text-white text-sm">Données intégrées au code (source initiale de SAMI)</p>
-              <span className={cn("px-2 py-0.5 rounded-full text-[10px] font-bold border",
-                integre.actif
-                  ? "bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-100 dark:border-emerald-500/20"
-                  : "bg-gray-100 dark:bg-slate-700 text-gray-500 dark:text-slate-300 border-gray-200 dark:border-slate-600")}>
-                {integre.actif ? 'Actif — envoyé à chaque question' : 'Désactivé'}
-              </span>
-            </div>
-            <p className="text-xs text-gray-500 dark:text-slate-400 mt-1">
-              École, contacts, frais, bourses, filières et admission, écrits dans le fichier academic_config.py
-              ({integre.chars.toLocaleString('fr-FR')} caractères). Ce n'est pas un document : il ne se modifie pas ici,
-              mais vous pouvez le consulter et le désactiver pour que SAMI n'utilise que vos documents.
-            </p>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button onClick={viewIntegre}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-gray-500 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-[#006666] transition-all">
-              <Eye size={13}/> Voir
-            </button>
-            <button onClick={toggleIntegre} disabled={integreBusy}
-              className={cn("flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all disabled:opacity-40",
-                integre.actif
-                  ? "text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"
-                  : "text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10")}>
-              {integreBusy ? <Loader2 size={13} className="animate-spin"/> : <Power size={13}/>}
-              {integre.actif ? 'Désactiver' : 'Réactiver'}
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Upload zone */}
       <div className="mb-8 p-6 rounded-2xl bg-white dark:bg-slate-800/50 border-2 border-dashed border-gray-200 dark:border-slate-600 hover:border-[#006666] dark:hover:border-[#006666] transition-all">
@@ -648,6 +652,10 @@ export default function AdminKnowledge() {
             {uploading ? 'Indexation…' : 'Choisir un fichier'}
             <input type="file" accept=".pdf,.txt,.docx,.md" className="hidden" onChange={handleUpload} disabled={working}/>
           </label>
+          <button onClick={openNew} disabled={working}
+            className="flex items-center gap-2 px-5 py-2.5 rounded-xl font-bold text-sm transition-all shadow-sm shrink-0 bg-white dark:bg-slate-700 border border-[#006666] text-[#006666] dark:text-teal-300 hover:bg-[#006666]/10 disabled:opacity-50">
+            <FilePlus size={15}/> Rédiger un texte
+          </button>
         </div>
         <label className="flex items-center gap-2 mt-3 text-xs text-gray-600 dark:text-slate-300 cursor-pointer w-fit">
           <input type="checkbox" checked={pinNew} onChange={e=>setPinNew(e.target.checked)} className="accent-[#006666]"/>
@@ -772,7 +780,7 @@ export default function AdminKnowledge() {
                       <button onClick={() => handleView(doc)}
                         title="Voir le contenu du document"
                         className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-gray-500 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-700 hover:text-[#006666] transition-all">
-                        <Eye size={13}/> Voir
+                        <Eye size={13}/> {canEdit(doc) ? 'Voir / Modifier' : 'Voir'}
                       </button>
                       {doc.etat !== 'orphelin' && <button onClick={() => askReplace(doc)} disabled={working}
                         title="Remplacer par un nouveau fichier"
